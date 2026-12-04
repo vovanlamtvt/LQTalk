@@ -6,8 +6,8 @@ import { fileURLToPath } from "url";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   createLiveTranscriptionSession,
+  speechTranslateSinglePass,
   synthesizeSpeech,
-  transcribeAudio,
   translateText,
 } from "./server/gemini.ts";
 import type {
@@ -52,7 +52,8 @@ function formatGeminiError(err: unknown): { status: number; message: string; deb
   if (statusProp === 429 || raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
     return {
       status: 429,
-      message: "Hệ thống đang quá tải hoặc vượt hạn mức tạm thời. Vui lòng thử lại sau ít giây.",
+      message:
+        "Đã vượt giới hạn lượt gọi AI miễn phí trong ngày. Vui lòng thử lại sau hoặc dùng API key có thanh toán trong Settings > Secrets.",
       debug: raw.slice(0, 300),
     };
   }
@@ -109,8 +110,6 @@ async function startServer() {
         typeof body.mimeType === "string" && body.mimeType.startsWith("audio/")
           ? body.mimeType
           : "audio/webm";
-      const sourceLang = direction === "vi-to-en" ? "vi" : "en";
-
       const rawContext = Array.isArray(body.context) ? body.context : [];
       const safeContext: ContextTurn[] = rawContext
         .slice(-3)
@@ -125,35 +124,14 @@ async function startServer() {
           translated: item.translated.slice(0, 500),
         }));
 
-      const transcription = await transcribeAudio(body.audioBase64, mimeType, sourceLang);
-      if (transcription.isUnclear || !transcription.text) {
-        res.json({
-          isUnclear: true,
-          sourceText: "",
-          translatedText: "",
-          uncertaintyNote: "Chưa nghe rõ nội dung. Vui lòng nói lại.",
-        });
-        return;
-      }
-
-      const translation = await translateText(transcription.text, direction, safeContext);
-      if (translation.isUnclear && !translation.translatedText) {
-        res.json({
-          isUnclear: true,
-          sourceText: transcription.text,
-          translatedText: "",
-          uncertaintyNote:
-            translation.uncertaintyNote || "Chưa nghe rõ nội dung. Vui lòng nói lại.",
-        });
-        return;
-      }
-
-      res.json({
-        isUnclear: translation.isUnclear,
-        sourceText: transcription.text,
-        translatedText: translation.translatedText,
-        uncertaintyNote: translation.uncertaintyNote,
+      const result = await speechTranslateSinglePass({
+        audioBase64: body.audioBase64,
+        mimeType,
+        direction,
+        context: safeContext,
       });
+
+      res.json(result);
     } catch (err) {
       console.error("Error in /api/speech-translate:", err);
       const formatted = formatGeminiError(err);

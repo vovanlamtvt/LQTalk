@@ -31,14 +31,28 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 1): Promise<T> {
     return await fn();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const isClientError =
-      msg.includes("400") || msg.includes("403") || msg.includes("404") || msg.includes("API_KEY_INVALID");
-    if (retries > 0 && !isClientError) {
+    const isNonRetryable =
+      msg.includes("400") ||
+      msg.includes("403") ||
+      msg.includes("404") ||
+      msg.includes("429") ||
+      msg.includes("RESOURCE_EXHAUSTED") ||
+      msg.includes("API_KEY_INVALID");
+    if (retries > 0 && !isNonRetryable) {
       await new Promise((r) => setTimeout(r, 350));
       return withRetry(fn, retries - 1);
     }
     throw err;
   }
+}
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const statusProp =
+    typeof err === "object" && err !== null && "status" in err
+      ? Number((err as { status: unknown }).status)
+      : undefined;
+  return statusProp === 429 || msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED");
 }
 
 export type TranslationDirection = "vi-to-en" | "en-to-vi";
@@ -131,10 +145,10 @@ export async function transcribeAudio(
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("404") || msg.includes("NOT_FOUND")) {
+    if (msg.includes("404") || msg.includes("NOT_FOUND") || isQuotaError(err)) {
       response = await withRetry(() =>
         ai.models.generateContent({
-          model: "gemini-4-hydrogen",
+          model: "gemini-3.1-flash-lite",
           contents: {
             parts: [
               {
@@ -149,7 +163,7 @@ export async function transcribeAudio(
             ],
           },
           config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           },
         })
       );
@@ -197,35 +211,47 @@ export async function translateText(
           .join("\n")}\n`
       : "";
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: `${contextBlock}\n${directionInstruction}\n"""${trimmed}"""`,
-      config: {
-        systemInstruction: VIETTALK_INTERPRETER_PROMPT,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            translatedText: {
-              type: Type.STRING,
-              description: "Bản dịch tự nhiên và chính xác của nội dung đầu vào.",
+  const runTranslation = (model: string, thinkingLevel: ThinkingLevel) =>
+    withRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: `${contextBlock}\n${directionInstruction}\n"""${trimmed}"""`,
+        config: {
+          systemInstruction: VIETTALK_INTERPRETER_PROMPT,
+          thinkingConfig: { thinkingLevel },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              translatedText: {
+                type: Type.STRING,
+                description: "Bản dịch tự nhiên và chính xác của nội dung đầu vào.",
+              },
+              isUnclear: {
+                type: Type.BOOLEAN,
+                description: "true nếu câu đầu vào quá rời rạc, nhiễu hoặc không thể dịch chắc chắn.",
+              },
+              uncertaintyNote: {
+                type: Type.STRING,
+                description: "Cảnh báo ngắn bằng tiếng Việt nếu có phần chưa chắc chắn, ngược lại để chuỗi rỗng.",
+              },
             },
-            isUnclear: {
-              type: Type.BOOLEAN,
-              description: "true nếu câu đầu vào quá rời rạc, nhiễu hoặc không thể dịch chắc chắn.",
-            },
-            uncertaintyNote: {
-              type: Type.STRING,
-              description: "Cảnh báo ngắn bằng tiếng Việt nếu có phần chưa chắc chắn, ngược lại để chuỗi rỗng.",
-            },
+            required: ["translatedText", "isUnclear", "uncertaintyNote"],
           },
-          required: ["translatedText", "isUnclear", "uncertaintyNote"],
         },
-      },
-    })
-  );
+      })
+    );
+
+  let response;
+  try {
+    response = await runTranslation("gemini-4-hydrogen", ThinkingLevel.LOW);
+  } catch (err) {
+    if (isQuotaError(err)) {
+      response = await runTranslation("gemini-3.1-flash-lite", ThinkingLevel.MINIMAL);
+    } else {
+      throw err;
+    }
+  }
 
   const jsonStr = (response.text ?? "{}").trim();
   try {
@@ -244,6 +270,157 @@ export async function translateText(
       translatedText: jsonStr,
       isUnclear: false,
       uncertaintyNote: "",
+    };
+  }
+}
+
+export async function speechTranslateSinglePass(params: {
+  audioBase64: string;
+  mimeType: string;
+  direction: TranslationDirection;
+  context?: ContextTurn[];
+}): Promise<{
+  sourceText: string;
+  translatedText: string;
+  isUnclear: boolean;
+  uncertaintyNote: string;
+}> {
+  const { audioBase64, mimeType, direction, context = [] } = params;
+  const safeMime = mimeType.split(";")[0].trim() || "audio/wav";
+
+  const sourceLangLabel = direction === "vi-to-en" ? "tiếng Việt" : "tiếng Anh (English)";
+  const targetLangLabel = direction === "vi-to-en" ? "tiếng Anh (English)" : "tiếng Việt";
+
+  const contextBlock =
+    context.length > 0
+      ? `\nNgữ cảnh hội thoại gần nhất (chỉ tham khảo ngữ cảnh, KHÔNG lặp lại):\n${context
+          .slice(-3)
+          .map((c, idx) => `${idx + 1}. "${c.source}" -> "${c.translated}"`)
+          .join("\n")}\n`
+      : "";
+
+  const instruction = `${contextBlock}
+Hãy nghe đoạn âm thanh ${sourceLangLabel} đính kèm và thực hiện đúng 2 việc:
+1. Chép lại chính xác nguyên văn lời nói vào "sourceText" (giữ nguyên tên riêng, địa danh, số liệu).
+2. Dịch tự nhiên, đúng ngữ cảnh giao tiếp sang ${targetLangLabel} vào "translatedText".
+
+QUY TẮC BẮT BUỘC KHI KHÔNG NGHE RÕ:
+- Nếu âm thanh im lặng, chỉ có tạp âm, hoặc không thể nghe rõ lời nói: KHÔNG tự đoán hay bịa nội dung. Đặt isUnclear = true, sourceText = "", translatedText = "", uncertaintyNote = "Chưa nghe rõ nội dung. Vui lòng nói lại.".
+- Nếu nghe được phần lớn nhưng có từ hơi mơ hồ: vẫn ghi nhận và dịch sát nghĩa nhất, kèm ghi chú ngắn bằng tiếng Việt trong "uncertaintyNote".
+- Không tự trả lời thay người nói.`;
+
+  const runSinglePass = (model: string, thinkingLevel: ThinkingLevel) =>
+    withRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: safeMime,
+                data: audioBase64,
+              },
+            },
+            {
+              text: instruction,
+            },
+          ],
+        },
+        config: {
+          systemInstruction: VIETTALK_INTERPRETER_PROMPT,
+          thinkingConfig: { thinkingLevel },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              sourceText: {
+                type: Type.STRING,
+                description: "Lời nói gốc nghe được từ âm thanh.",
+              },
+              translatedText: {
+                type: Type.STRING,
+                description: "Bản dịch tự nhiên sang ngôn ngữ đích.",
+              },
+              isUnclear: {
+                type: Type.BOOLEAN,
+                description: "true nếu im lặng, nhiễu hoặc không nghe rõ.",
+              },
+              uncertaintyNote: {
+                type: Type.STRING,
+                description: "Thông báo bằng tiếng Việt nếu chưa nghe rõ hoặc có phần chưa chắc chắn.",
+              },
+            },
+            required: ["sourceText", "translatedText", "isUnclear", "uncertaintyNote"],
+          },
+        },
+      })
+    );
+
+  let response;
+  try {
+    response = await runSinglePass("gemini-4-hydrogen", ThinkingLevel.LOW);
+  } catch (err) {
+    if (!isQuotaError(err)) {
+      throw err;
+    }
+    try {
+      response = await runSinglePass("gemini-3.1-flash-lite", ThinkingLevel.MINIMAL);
+    } catch {
+      const sourceLang = direction === "vi-to-en" ? "vi" : "en";
+      const transcribed = await transcribeAudio(audioBase64, mimeType, sourceLang);
+      if (transcribed.isUnclear || !transcribed.text) {
+        return {
+          sourceText: "",
+          translatedText: "",
+          isUnclear: true,
+          uncertaintyNote: "Chưa nghe rõ nội dung. Vui lòng nói lại.",
+        };
+      }
+      const translated = await translateText(transcribed.text, direction, context);
+      return {
+        sourceText: transcribed.text,
+        translatedText: translated.translatedText,
+        isUnclear: translated.isUnclear,
+        uncertaintyNote: translated.uncertaintyNote,
+      };
+    }
+  }
+
+  const jsonStr = (response.text ?? "{}").trim();
+  try {
+    const parsed = JSON.parse(jsonStr) as {
+      sourceText?: string;
+      translatedText?: string;
+      isUnclear?: boolean;
+      uncertaintyNote?: string;
+    };
+    const sourceText = (parsed.sourceText ?? "").trim();
+    const translatedText = (parsed.translatedText ?? "").trim();
+    const unclear = Boolean(parsed.isUnclear) || isTranscriptUnclear(sourceText) || !translatedText;
+
+    if (unclear && !translatedText) {
+      return {
+        sourceText: "",
+        translatedText: "",
+        isUnclear: true,
+        uncertaintyNote:
+          (parsed.uncertaintyNote ?? "").trim() ||
+          "Chưa nghe rõ nội dung. Vui lòng nói lại.",
+      };
+    }
+
+    return {
+      sourceText,
+      translatedText,
+      isUnclear: Boolean(parsed.isUnclear),
+      uncertaintyNote: (parsed.uncertaintyNote ?? "").trim(),
+    };
+  } catch {
+    return {
+      sourceText: "",
+      translatedText: "",
+      isUnclear: true,
+      uncertaintyNote: "Chưa nghe rõ nội dung. Vui lòng nói lại.",
     };
   }
 }
