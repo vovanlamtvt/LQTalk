@@ -117,6 +117,8 @@ export function LiveSubtitleView({
   const listenStateRef = useRef(listenState);
   const readAloudRef = useRef(readTranslationAloud);
   const settingsRef = useRef(settings);
+  const fallbackStartedRef = useRef(false);
+  const wsReadyRef = useRef(false);
 
   listenStateRef.current = listenState;
   readAloudRef.current = readTranslationAloud;
@@ -209,6 +211,8 @@ export function LiveSubtitleView({
 
   const startChunkFallback = useCallback(
     (stream: MediaStream) => {
+      if (fallbackStartedRef.current) return;
+      fallbackStartedRef.current = true;
       setUsingChunkFallback(true);
       const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
@@ -295,6 +299,8 @@ export function LiveSubtitleView({
       setListenState("listening");
       listenStateRef.current = "listening";
       setUsingChunkFallback(false);
+      fallbackStartedRef.current = false;
+      wsReadyRef.current = false;
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live-transcribe?lang=en`);
@@ -348,7 +354,9 @@ export function LiveSubtitleView({
             message?: string;
           };
 
-          if (msg.type === "interim") {
+          if (msg.type === "ready") {
+            wsReadyRef.current = true;
+          } else if (msg.type === "interim") {
             setInterimEnglish(msg.text || "");
           } else if (msg.type === "transcript") {
             setPendingEnglish(msg.text || "");
@@ -376,7 +384,17 @@ export function LiveSubtitleView({
       };
 
       ws.onerror = () => {
-        if (listenStateRef.current === "listening" && streamRef.current && !usingChunkFallback) {
+        if (listenStateRef.current === "listening" && streamRef.current) {
+          startChunkFallback(streamRef.current);
+        }
+      };
+
+      ws.onclose = () => {
+        if (
+          listenStateRef.current === "listening" &&
+          streamRef.current &&
+          !wsReadyRef.current
+        ) {
           startChunkFallback(streamRef.current);
         }
       };
