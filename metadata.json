@@ -1,0 +1,6 @@
+{
+  "name": "VietTalk",
+  "description": "VietTalk – Trợ lý giao tiếp tiếng Anh – Việt bằng giọng nói theo thời gian thực.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
